@@ -81,6 +81,14 @@ func (c *Client) SendViaDraft(ctx context.Context, userID string, msg models.Mes
 after which Exchange moves the message to Sent Items itself. This costs two Graph calls per send instead
 of one — the price of a real, caller-chosen `Message-ID`.
 
+### Recipient display names
+
+The existing `recipients` helper sets `emailAddress.address` to whatever string it is given, so
+`"Someone <a@b.com>"` would reach Graph as a single malformed address. It is extended to split the
+`Name <addr>` form and set `emailAddress.name` and `emailAddress.address` separately, leaving bare
+addresses untouched. This fixes a latent bug for every caller rather than working around it in the
+service.
+
 ### `Ping`
 
 `NewClient` performs no network I/O — a bad secret surfaces on first send. `Ping(ctx) error` acquires a
@@ -109,13 +117,14 @@ fails.
 | `CLIENT_SECRET` | — (required) | App secret |
 | `PORT` | `8090` | HTTP listen port |
 | `API_KEY` | unset | If set, required on every request |
-| `ALLOWED_SENDERS` | unset | CSV allowlist of `from` addresses |
 | `USER_CACHE_TTL` | `1h` | Address → Graph user ID cache lifetime |
 | `MAX_ATTACHMENT_BYTES` | `3145728` | Total decoded attachment bytes per message |
 | `TRUSTED_PROXIES` | `127.0.0.1,10.0.0.0/8` | Gin trusted proxy list |
 
-`ALLOWED_SENDERS` entries are matched case-insensitively and may be a full address
-(`sales@example.com`) or a domain suffix (`@example.com`). Unset means any mailbox in the tenant.
+`API_KEY` is the only access control. When set, every request must carry it as `X-API-Key` or
+`Authorization: Bearer <key>`, compared with `subtle.ConstantTimeCompare`; when unset the service is open,
+matching `emailService` exactly so it drops in unchanged. There is no sender allowlist — any mailbox in
+the tenant may be used as `from`, so the key is what stands between a caller and the whole tenant.
 
 The Azure app registration needs `Mail.Send`, `Mail.ReadWrite` (drafts) and `User.Read.All`, all as
 **Application** permissions with admin consent.
@@ -127,7 +136,7 @@ Single `main` package at the repo root, mirroring `emailService`'s layout.
 | File | Responsibility |
 | --- | --- |
 | `main.go` | config load, Graph client + `Ping`, Gin router, routes |
-| `config.go` | `Config` struct, env parsing, validation, allowlist matching |
+| `config.go` | `Config` struct, env parsing, defaults, validation |
 | `graph.go` | `graphSender`: user-ID cache, `EmailBody` → library calls |
 | `emails.go` | `EmailBody` / `Attachment` wire types, sentinel errors |
 | `handlers.go` | HTTP handlers, using the request context |
@@ -162,16 +171,28 @@ Flow:
 
 1. Bind JSON; `parseEmail(from)` yields the address.
 2. Reject an empty `from`, or a message with no `to`, `cc` or `bcc` recipients.
-3. Allowlist check.
-4. Sum decoded attachment sizes; reject over `MAX_ATTACHMENT_BYTES`.
-5. Resolve the address to a Graph user ID, memoised in an RWMutex-guarded map with `USER_CACHE_TTL`.
+3. Sum decoded attachment sizes; reject over `MAX_ATTACHMENT_BYTES`.
+4. Resolve the address to a Graph user ID, memoised in an RWMutex-guarded map with `USER_CACHE_TTL`.
    Only successful lookups are cached.
-6. `generateMessageID(fromAddr)` → `<hex@domain>`, where the domain comes from `from`. The old service
+5. `generateMessageID(fromAddr)` → `<hex@domain>`, where the domain comes from `from`. The old service
    took it from the stored `userName`.
-7. Build the message via `graphmail.NewMessage(...)` with `WithCC`, `WithBCC`,
+6. Build the message via `graphmail.NewMessage(...)` with `WithCC`, `WithBCC`,
    `WithInternetMessageID` and `WithAttachments`. Body is always `text/html`, as before.
-8. `SendViaDraft`.
-9. `200 {"status":1,"messageId":"<...>"}`.
+7. `SendViaDraft`.
+8. `200 {"status":1,"messageId":"<...>"}`.
+
+#### Recipient addresses
+
+Every `to`, `cc` and `bcc` entry accepts either a bare address (`a@example.com`) or a display-name form
+(`Someone Else <a@example.com>`, including a quoted name), exactly as `emailService` did. Each entry runs
+through `parseEmail`, and the two halves are set separately on the Graph recipient — `emailAddress.name`
+and `emailAddress.address` — rather than being handed over as one string, which Graph would treat as a
+malformed address. `parseEmail` gains a trim of surrounding double quotes so `"Someone Else" <a@b.com>`
+yields the name `Someone Else`; the old code left the quotes in place because SMTP wanted them there.
+
+Unlike `from`, recipient display names **are** honoured: Graph puts them in the outgoing headers, so this
+is the one place the `Name <addr>` form still affects what the recipient sees. An entry with an empty
+address is dropped, matching the library's existing `recipients` helper.
 
 ### `GET /check/:email`
 
@@ -194,7 +215,6 @@ Every error stays `{"error":"<message>"}`. Sentinel errors in the service map to
 | --- | --- |
 | Malformed JSON, empty `from`, no recipients, bad base64 | 400 |
 | Missing or wrong `API_KEY` | 401 |
-| `from` not in `ALLOWED_SENDERS` | 403 |
 | Mailbox not found in the tenant | 404 |
 | Attachments over the byte limit | 413 |
 | Graph create/send failure | 500 |
@@ -220,12 +240,12 @@ Worth knowing before cutover:
 
 Test-driven, and entirely offline:
 
-- **Library**: attachment building, option composition, `ContentID` defaulting, base64 round-trip.
-- **`helpers_test.go`**: carried over from `emailService` unchanged.
-- **Config**: env parsing, defaults, missing-required detection, allowlist matching (exact, domain
-  suffix, case-insensitivity, unset = allow all).
-- **Message building**: `EmailBody` → `models.Messageable`, asserting recipients, HTML body,
-  `internetMessageId`, inline vs attached parts.
+- **Library**: attachment building, option composition, `ContentID` defaulting, base64 round-trip, and
+  recipient parsing — bare address, `Name <addr>`, `"Quoted Name" <addr>`, empty entry dropped.
+- **`helpers_test.go`**: carried over from `emailService`, extended for the quote-trimming change.
+- **Config**: env parsing, defaults, missing-required detection.
+- **Message building**: `EmailBody` → `models.Messageable`, asserting recipient names and addresses,
+  HTML body, `internetMessageId`, inline vs attached parts.
 - **Handlers**: every status code in the table above, driven through `httptest` against a stub `sender`.
 - **Middleware**: API key present, absent, wrong, and not configured.
 
