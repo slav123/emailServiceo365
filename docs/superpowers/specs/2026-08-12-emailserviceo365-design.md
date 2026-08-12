@@ -117,14 +117,29 @@ fails.
 | `CLIENT_SECRET` | — (required) | App secret |
 | `PORT` | `8090` | HTTP listen port |
 | `API_KEY` | unset | If set, required on every request |
+| `ALLOWED_SENDERS` | unset | Caller IP/CIDR allowlist, used only when `API_KEY` is unset |
 | `USER_CACHE_TTL` | `1h` | Address → Graph user ID cache lifetime |
 | `MAX_ATTACHMENT_BYTES` | `3145728` | Total decoded attachment bytes per message |
 | `TRUSTED_PROXIES` | `127.0.0.1,10.0.0.0/8` | Gin trusted proxy list |
 
-`API_KEY` is the only access control. When set, every request must carry it as `X-API-Key` or
-`Authorization: Bearer <key>`, compared with `subtle.ConstantTimeCompare`; when unset the service is open,
-matching `emailService` exactly so it drops in unchanged. There is no sender allowlist — any mailbox in
-the tenant may be used as `from`, so the key is what stands between a caller and the whole tenant.
+### Access control
+
+Any caller that reaches this service can send as any mailbox in the tenant, so it is gated by one of two
+mechanisms, chosen by configuration:
+
+1. **`API_KEY` set** — every request must carry it as `X-API-Key` or `Authorization: Bearer <key>`,
+   compared with `subtle.ConstantTimeCompare`. `ALLOWED_SENDERS` is ignored; the key alone decides.
+2. **`API_KEY` unset, `ALLOWED_SENDERS` set** — the caller's IP must match the list. Entries are bare
+   addresses (`203.0.113.7`) or CIDR blocks (`10.0.0.0/8`), IPv4 or IPv6, comma-separated. They are
+   parsed once at startup with `net/netip`; a malformed entry aborts startup rather than silently
+   failing open.
+3. **Both unset** — open, exactly like `emailService`, so it drops in unchanged.
+
+The client IP comes from `c.ClientIP()`, which trusts `X-Forwarded-For` only from the hops listed in
+`TRUSTED_PROXIES`. That coupling is the sharp edge of the IP mode: too broad a proxy list lets a caller
+spoof its way past the allowlist with a forged header, while too narrow a list sees the load balancer's
+address instead of the real client and rejects everyone. Deployments using this mode must set
+`TRUSTED_PROXIES` to the actual front-end, and the README says so.
 
 The Azure app registration needs `Mail.Send`, `Mail.ReadWrite` (drafts) and `User.Read.All`, all as
 **Application** permissions with admin consent.
@@ -140,7 +155,7 @@ Single `main` package at the repo root, mirroring `emailService`'s layout.
 | `graph.go` | `graphSender`: user-ID cache, `EmailBody` → library calls |
 | `emails.go` | `EmailBody` / `Attachment` wire types, sentinel errors |
 | `handlers.go` | HTTP handlers, using the request context |
-| `middleware.go` | API key check |
+| `middleware.go` | access control: API key, else caller-IP allowlist |
 | `helpers.go` | `parseEmail`, `generateMessageID` (carried over verbatim) |
 
 Handlers depend on an interface, not on Graph:
@@ -215,6 +230,7 @@ Every error stays `{"error":"<message>"}`. Sentinel errors in the service map to
 | --- | --- |
 | Malformed JSON, empty `from`, no recipients, bad base64 | 400 |
 | Missing or wrong `API_KEY` | 401 |
+| Caller IP not in `ALLOWED_SENDERS` | 403 |
 | Mailbox not found in the tenant | 404 |
 | Attachments over the byte limit | 413 |
 | Graph create/send failure | 500 |
@@ -243,11 +259,14 @@ Test-driven, and entirely offline:
 - **Library**: attachment building, option composition, `ContentID` defaulting, base64 round-trip, and
   recipient parsing — bare address, `Name <addr>`, `"Quoted Name" <addr>`, empty entry dropped.
 - **`helpers_test.go`**: carried over from `emailService`, extended for the quote-trimming change.
-- **Config**: env parsing, defaults, missing-required detection.
+- **Config**: env parsing, defaults, missing-required detection, and IP-list parsing — bare IPv4/IPv6,
+  CIDR, whitespace tolerance, malformed entry rejected at startup.
 - **Message building**: `EmailBody` → `models.Messageable`, asserting recipient names and addresses,
   HTML body, `internetMessageId`, inline vs attached parts.
 - **Handlers**: every status code in the table above, driven through `httptest` against a stub `sender`.
-- **Middleware**: API key present, absent, wrong, and not configured.
+- **Middleware**: the full precedence matrix — key set (present, absent, wrong, and that a set key makes
+  the IP list irrelevant), key unset with an IP list (inside a CIDR, outside it, IPv6), and both unset
+  meaning open.
 
 Live Graph sends stay manual: a documented `curl` sequence in the README plus the library's `example/`.
 
