@@ -1,0 +1,5 @@
+.superpowers/
+.env
+server
+*.exe
+emailServiceo365
