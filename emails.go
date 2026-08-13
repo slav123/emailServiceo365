@@ -65,7 +65,7 @@ func (b EmailBody) decodeAttachments(maxBytes int) ([]graphmail.Attachment, erro
 		}
 		total += len(content)
 		if total > maxBytes {
-			return nil, fmt.Errorf("%w of %d bytes", ErrTooLarge, maxBytes)
+			return nil, fmt.Errorf("%w: %s pushes total over %d bytes", ErrTooLarge, a.FileName, maxBytes)
 		}
 		out = append(out, graphmail.Attachment{
 			Name:        a.FileName,
