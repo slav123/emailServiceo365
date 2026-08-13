@@ -16,7 +16,7 @@ import (
 // gated.
 func TestRouterLeavesProbeEndpointsUngated(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	cfg := &Config{APIKey: "secret-key"}
+	cfg := &Config{APIKey: "secret-key", MaxAttachmentBytes: 3145728}
 	router, err := newRouter(cfg, &stubSender{messageID: "<mid@example.com>"})
 	if err != nil {
 		t.Fatalf("newRouter: %v", err)

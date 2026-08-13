@@ -74,34 +74,61 @@ Single `main` package at the repo root.
 
 | File | Responsibility |
 | --- | --- |
-| `main.go` | Config load, Graph client + `Ping`, `newRouter` (route registration, trusted proxies, access-control wiring), `run` |
+| `main.go` | Config load, Graph client + timeout-bounded `Ping`, `newRouter` (route registration, trusted proxies, access-control wiring), `run`, `serve` (HTTP server timeouts + graceful shutdown) |
 | `config.go` | `Config` struct, env parsing, defaults, `ALLOWED_SENDERS`/`TRUSTED_PROXIES` parsing, validation |
 | `graph.go` | `graphSender`: address→user-ID cache, `EmailBody` → library calls (`ResolveUserID`, `SendViaDraft`) |
 | `emails.go` | `EmailBody`/`Attachment` wire types, request validation, attachment decode/size-check, sentinel errors |
 | `handlers.go` | HTTP handlers (`sendEmailHandler`, `checkEmailHandler`, `healthHandler`), error→status mapping |
 | `middleware.go` | `accessControl`: API key, else caller-IP allowlist |
-| `helpers.go` | `parseEmail` (display-name/address split), `generateMessageID` |
+| `helpers.go` | `parseEmail` (display-name/address split), `validAddress` (OData-filter safety), `generateMessageID` |
 
 Handlers depend on a `sender` interface (`Send`, `Check`), implemented by `*graphSender`, so the HTTP
 layer is testable with a stub and no live tenant. `graphSender` itself depends on two narrow
 interfaces, `userResolver` and `draftSender`, both satisfied by `*graphmail.Client` — this is what lets
 `graph_test.go` exercise the send path without a network call.
 
+## Address validation is a security control, not tidiness
+
+`validAddress` (`helpers.go`) rejects any address containing `'`, `"`, or `\`, and requires
+`net/mail.ParseAddress` to round-trip the string unchanged — so the display-name form fails it. It
+guards exactly one thing: the library's `ResolveUserID` builds `filter := fmt.Sprintf("mail eq '%s'",
+email)` with **no escaping**. `core-go-graphmail` is a published dependency pinned at v0.1.0 and is not
+ours to patch, so the escaping has to happen on this side of the call.
+
+Two concrete failures it prevents: `o'brien@example.com` is a legitimate address that produces a
+malformed filter and a permanent, confusing `500`; and `GET /check/a' or startswith(mail,'ceo` (Gin
+unescapes `%27` into a quote) produces a *valid* filter that returns `200` if any mailbox in the tenant
+starts with `ceo` — a directory-enumeration oracle, unauthenticated in the default open mode.
+
+It applies to exactly two inputs: the parsed `from` address (`EmailBody.validate`, → `ErrNoSender`) and
+the `/check/:email` path parameter (`checkEmailHandler`, → `ErrInvalidAddress`, mapped to 400 in
+`statusForError`). **Do not extend it to `to`/`cc`/`bcc`** — those never reach the filter, they only
+become Graph recipient objects, and callers rely on the `Name <addr@example.com>` form there.
+
 ## How the send path works
 
 `graphSender.Send` (`graph.go`), called from `sendEmailHandler`:
 
-1. `body.validate()` — rejects an empty/unparseable `from`, or zero recipients across `to`+`cc`+`bcc`.
-2. `body.decodeAttachments(cfg.MaxAttachmentBytes)` — base64-decodes each attachment, summing bytes;
-   rejects the whole request if the running total exceeds the limit, naming the attachment that tipped
-   it over.
+0. `sendEmailHandler` wraps the body in `http.MaxBytesReader` at `2 × MaxAttachmentBytes` *before*
+   binding — twice the decoded budget covers base64 inflation plus the JSON envelope. The bind is
+   `ShouldBindJSON`, deliberately **not** `BindJSON`: `BindJSON` is `MustBindWith`, which aborts with
+   its own 400 and commits the header, which would then fight the 413 Gin derives from
+   `http.MaxBytesError`. Don't switch it back.
+1. `body.validate()` — rejects a `from` that is empty or fails `validAddress` (see above), or zero
+   recipients across `to`+`cc`+`bcc`.
+2. `body.decodeAttachments(cfg.MaxAttachmentBytes)` — for each attachment, first checks the running
+   total against `maxDecodedLen(a.Content)`, an upper bound computed *without* decoding, so an
+   oversized payload is never materialised in memory; then decodes and re-checks the exact total. Both
+   checks are load-bearing: the bound is the DoS guard, the post-decode total is the precise limit.
 3. `parseEmail(body.From)` extracts the bare address; the display name is discarded here (Exchange
    sets `From` from the mailbox, not from caller input).
 4. `g.userID(ctx, fromAddr)` — checked against an in-memory `map[string]cacheEntry` guarded by an
-   `RWMutex`; a hit that hasn't expired (`USER_CACHE_TTL`) skips the Graph call. Only successful
-   resolutions are cached — a transient Graph error never sticks in the cache. Expired entries are not
-   proactively evicted; they are just overwritten the next time that same address is looked up (see
-   "Known rough edges").
+   `RWMutex`; a hit that hasn't expired (`USER_CACHE_TTL`) skips the Graph call. **The key is
+   lowercased**, because Graph's `mail eq` is case-insensitive: `a@x.com` and `A@X.com` resolve to the
+   same mailbox, and keying on the raw caller string would let one mailbox mint unlimited entries in a
+   cache that never evicts. Only successful resolutions are cached — a transient Graph error never
+   sticks. Expired entries are not proactively evicted; they are just overwritten the next time that
+   same address is looked up (see "Known rough edges").
 5. `generateMessageID(fromAddr)` builds a fresh, random `<hex@domain>` Message-ID from the sender's
    domain.
 6. `buildMessage` calls `graphmail.NewMessage` with `WithCC`, `WithBCC`, `WithInternetMessageID`, and
@@ -113,7 +140,27 @@ interfaces, `userResolver` and `draftSender`, both satisfied by `*graphmail.Clie
    Sent Items as part of the same operation — the response only comes back once both steps succeed.
 8. Handler returns `200 {"status":1,"messageId":"<...>"}`.
 
-`graphSender.Check` just calls `userID` and discards the ID, so it shares the cache with `Send`.
+`graphSender.Check` runs the same `parseEmail` + lowercase normalisation and then calls `userID`,
+discarding the ID — so `/check` and `/send` share one cache entry per mailbox rather than one per
+spelling.
+
+## Process lifecycle
+
+`run` (`main.go`) does three things worth knowing before changing them:
+
+- **`client.Ping` is wrapped in a 15-second `context.WithTimeout`**, with a log line on each side. An
+  AAD token endpoint that hangs rather than refusing would otherwise leave the process never listening
+  and never logging anything — the operator sees silence and App Runner rolls the deploy back with no
+  diagnostic.
+- **`serve` builds an explicit `http.Server`** (10s read-header, 60s read, 120s write, 120s idle)
+  instead of `router.Run`, which sets only `Addr` and `Handler`. Without timeouts idle connections are
+  never reaped and a hung Graph call is unbounded — a regression against the old service, which
+  bounded SMTP at 10s connect / 20s send. `WriteTimeout` is the largest because a single send is two
+  Graph round-trips plus Kiota's internal retries.
+- **`SIGTERM`/`SIGINT` triggers `srv.Shutdown` with a 30-second budget.** App Runner sends `SIGTERM` on
+  every deploy; a send killed between `CreateDraft` and `SendDraft` leaves a permanent orphaned draft
+  in a real user's mailbox. `http.ErrServerClosed` is the expected result of a clean stop and must not
+  be reported as a failure.
 
 ## API endpoints
 
@@ -138,9 +185,13 @@ here.
 ## Known rough edges
 
 - **The user-ID cache never actively evicts.** `graphSender.cache` only grows or overwrites; there is
-  no sweep for expired entries. Accepted because only successful lookups are cached, so the map is
-  bounded by the number of distinct real mailboxes this deployment actually sends as — not by request
-  volume.
+  no sweep for expired entries. Accepted because only successful lookups are cached and the key is
+  lowercased, so the map is bounded by the number of distinct real mailboxes this deployment actually
+  sends as — not by request volume. That premise is what the lowercasing protects; don't remove it.
+- **A failed send can orphan a draft.** `SendViaDraft` creates a draft and then sends it. If the send
+  half fails, the draft stays in the user's Drafts folder and nothing cleans it up. Under a Graph
+  brownout with a retrying client these accumulate. Not fixed here — it would need a compensating
+  delete in `core-go-graphmail`, which is a pinned external dependency.
 - **`ALLOWED_SENDERS` is IP-based despite its name**, and its correctness depends entirely on
   `TRUSTED_PROXIES` matching the real proxy topology. Get this wrong and the allowlist is either
   bypassable or useless.

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +30,25 @@ func TestValidate(t *testing.T) {
 			name: "from with no address",
 			body: EmailBody{From: "   ", To: []string{"b@example.com"}},
 			want: ErrNoSender,
+		},
+		{
+			// The from address is interpolated into Graph's OData user filter
+			// without escaping, so anything that is not a plain address is
+			// rejected before it can get there.
+			name: "from parses to an invalid address",
+			body: EmailBody{From: "o'brien@example.com", To: []string{"b@example.com"}},
+			want: ErrNoSender,
+		},
+		{
+			name: "from with a quoted filter injection",
+			body: EmailBody{From: "Someone <a' or startswith(mail,'ceo>", To: []string{"b@example.com"}},
+			want: ErrNoSender,
+		},
+		{
+			// Recipients are not held to validAddress: they never reach the
+			// filter, and callers rely on the display-name form.
+			name: "recipients may use the display-name form",
+			body: EmailBody{From: "a@example.com", To: []string{"Bob <b@example.com>"}},
 		},
 		{
 			// emailService returned 200 here because the BCC-to-self recipient
@@ -103,6 +124,31 @@ func TestDecodeAttachmentsEnforcesTotalSize(t *testing.T) {
 	}
 	if _, err := body.decodeAttachments(22); err != nil {
 		t.Errorf("decodeAttachments() = %v, want nil at exactly the limit", err)
+	}
+}
+
+// TestDecodeAttachmentsRejectsOversizedWithoutDecoding proves the size check
+// runs before the decode: the payload is not valid base64, so a decode-first
+// implementation would return ErrBadAttachment instead.
+func TestDecodeAttachmentsRejectsOversizedWithoutDecoding(t *testing.T) {
+	body := EmailBody{Attachments: []Attachment{
+		{FileName: "big.bin", Content: strings.Repeat("!", 4096)},
+	}}
+
+	if _, err := body.decodeAttachments(64); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("decodeAttachments() = %v, want ErrTooLarge without decoding", err)
+	}
+}
+
+func TestMaxDecodedLenNeverUnderestimates(t *testing.T) {
+	for _, in := range []string{"", "aGk=", "SGVsbG8gd29ybGQ=", "SGVsbG8h", "YQ=="} {
+		decoded, err := base64.StdEncoding.DecodeString(in)
+		if err != nil {
+			t.Fatalf("fixture %q is not valid base64: %v", in, err)
+		}
+		if got := maxDecodedLen(in); got < len(decoded) {
+			t.Errorf("maxDecodedLen(%q) = %d, want >= %d (an underestimate would reject valid requests)", in, got, len(decoded))
+		}
 	}
 }
 

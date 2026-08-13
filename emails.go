@@ -20,6 +20,9 @@ type Attachment struct {
 // EmailBody is the POST /send request. The shape matches emailService exactly,
 // so callers switch by changing the URL.
 type EmailBody struct {
+	// MessageId is accepted only for wire compatibility with emailService and
+	// is deliberately ignored: buildMessage always stamps a freshly generated
+	// ID, because Graph ignores a caller-supplied internetMessageId anyway.
 	MessageId   string       `json:"messageId,omitempty"`
 	From        string       `json:"from"`
 	To          []string     `json:"to"`
@@ -31,15 +34,20 @@ type EmailBody struct {
 }
 
 var (
-	ErrNoSender      = errors.New("from is required")
-	ErrNoRecipients  = errors.New("at least one recipient is required")
-	ErrBadAttachment = errors.New("attachment content is not valid base64")
-	ErrTooLarge      = errors.New("attachments exceed the size limit")
+	ErrNoSender       = errors.New("from is required")
+	ErrNoRecipients   = errors.New("at least one recipient is required")
+	ErrBadAttachment  = errors.New("attachment content is not valid base64")
+	ErrTooLarge       = errors.New("attachments exceed the size limit")
+	ErrInvalidAddress = errors.New("invalid email address")
 )
 
-// validate checks the request before any Graph call is made.
+// validate checks the request before any Graph call is made. The from address
+// must survive validAddress: it is the one address that reaches Graph's OData
+// user filter, which the library builds without escaping. Recipients are not
+// held to this — they only become Graph recipient objects, and callers rely on
+// the "Name <addr@example.com>" form there.
 func (b EmailBody) validate() error {
-	if _, addr := parseEmail(b.From); addr == "" {
+	if _, addr := parseEmail(b.From); !validAddress(addr) {
 		return ErrNoSender
 	}
 	if countAddresses(b.To)+countAddresses(b.CC)+countAddresses(b.BCC) == 0 {
@@ -59,6 +67,13 @@ func (b EmailBody) decodeAttachments(maxBytes int) ([]graphmail.Attachment, erro
 	out := make([]graphmail.Attachment, 0, len(b.Attachments))
 	total := 0
 	for _, a := range b.Attachments {
+		// Check the size before decoding, so an oversized payload is never
+		// materialised in memory. This is a guard in front of the exact check
+		// below, not a replacement for it.
+		if total+maxDecodedLen(a.Content) > maxBytes {
+			return nil, fmt.Errorf("%w: %s pushes total over %d bytes", ErrTooLarge, a.FileName, maxBytes)
+		}
+
 		content, err := base64.StdEncoding.DecodeString(a.Content)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s", ErrBadAttachment, a.FileName)
@@ -77,6 +92,23 @@ func (b EmailBody) decodeAttachments(maxBytes int) ([]graphmail.Attachment, erro
 		})
 	}
 	return out, nil
+}
+
+// maxDecodedLen is an upper bound on how many bytes a base64 payload decodes
+// to, computed without decoding it. Standard base64 packs 3 bytes into every 4
+// characters, and each trailing '=' stands in for one absent byte. Characters
+// the decoder skips (newlines) only inflate the count, so the result is never
+// an underestimate — which is what lets it gate the decode without ever
+// rejecting a request the exact post-decode check would have allowed.
+func maxDecodedLen(s string) int {
+	n := len(s) / 4 * 3
+	for i := 0; i < 2 && i < len(s) && s[len(s)-1-i] == '='; i++ {
+		n--
+	}
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 func countAddresses(entries []string) int {

@@ -177,6 +177,44 @@ func TestUserIDCacheAvoidsRepeatLookups(t *testing.T) {
 	}
 }
 
+// TestUserIDCacheIsCaseInsensitive locks in the cache key normalisation. Graph's
+// "mail eq" filter is case-insensitive, so every case variant of one address
+// resolves to the same mailbox; keying on the raw caller string would let a
+// single mailbox mint unlimited entries in a cache that never evicts.
+func TestUserIDCacheIsCaseInsensitive(t *testing.T) {
+	resolver := &fakeResolver{id: "user-1"}
+	g := newGraphSender(resolver, &fakeSender{}, testConfig())
+
+	for _, from := range []string{"A@X.com", "a@x.com", "a@X.com"} {
+		if _, err := g.Send(context.Background(), EmailBody{From: from, To: []string{"b@example.com"}}); err != nil {
+			t.Fatalf("Send(from=%q): %v", from, err)
+		}
+	}
+
+	if resolver.calls != 1 {
+		t.Errorf("resolver called %d times, want 1 — case-only variants must share one cache entry", resolver.calls)
+	}
+}
+
+// TestCheckSharesTheCacheWithSend covers the other half: Check must run the
+// same parseEmail + lowercase normalisation Send does, or /check/Bob <b@x.com>
+// reaches Graph as the whole string and misses the entry Send populated.
+func TestCheckSharesTheCacheWithSend(t *testing.T) {
+	resolver := &fakeResolver{id: "user-1"}
+	g := newGraphSender(resolver, &fakeSender{}, testConfig())
+
+	if _, err := g.Send(context.Background(), EmailBody{From: "a@x.com", To: []string{"b@example.com"}}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if err := g.Check(context.Background(), "Bob <A@X.com>"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+
+	if resolver.calls != 1 {
+		t.Errorf("resolver called %d times, want 1 — Check must normalise as Send does", resolver.calls)
+	}
+}
+
 func TestUserIDCacheExpires(t *testing.T) {
 	resolver := &fakeResolver{id: "user-1"}
 	cfg := testConfig()

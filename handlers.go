@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 
@@ -18,10 +19,26 @@ type sender interface {
 }
 
 // sendEmailHandler sends an email as the mailbox named in "from".
-func sendEmailHandler(s sender) gin.HandlerFunc {
+//
+// The request body is capped at twice MaxAttachmentBytes: base64 inflates the
+// payload by roughly a third and the JSON envelope adds the rest, so double the
+// decoded attachment budget accommodates any request the send path would
+// accept, while keeping an arbitrarily large body from being read into memory.
+func sendEmailHandler(cfg *Config, s sender) gin.HandlerFunc {
+	maxBodyBytes := int64(cfg.MaxAttachmentBytes) * 2
+
 	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
+
 		var body EmailBody
-		if err := c.BindJSON(&body); err != nil {
+		// ShouldBindJSON, not BindJSON: BindJSON aborts with a 400 and commits
+		// the header itself, which would fight MaxBytesReader's 413.
+		if err := c.ShouldBindJSON(&body); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("request body exceeds %d bytes", maxBodyBytes)})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -46,6 +63,14 @@ func checkEmailHandler(s sender) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "email is required"})
 			return
 		}
+		// Gin unescapes path params, so %27 arrives here as a quote. This
+		// address is interpolated straight into Graph's unescaped OData user
+		// filter, so reject anything that is not a plain mailbox address
+		// before it gets there.
+		if !validAddress(email) {
+			c.JSON(statusForError(ErrInvalidAddress), gin.H{"error": ErrInvalidAddress.Error()})
+			return
+		}
 
 		if err := s.Check(c.Request.Context(), email); err != nil {
 			c.JSON(statusForError(err), gin.H{"error": err.Error()})
@@ -67,7 +92,7 @@ func healthHandler() gin.HandlerFunc {
 // statusForError maps the send path's errors onto HTTP status codes.
 func statusForError(err error) int {
 	switch {
-	case errors.Is(err, ErrNoSender), errors.Is(err, ErrNoRecipients), errors.Is(err, ErrBadAttachment):
+	case errors.Is(err, ErrNoSender), errors.Is(err, ErrNoRecipients), errors.Is(err, ErrBadAttachment), errors.Is(err, ErrInvalidAddress):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrTooLarge):
 		return http.StatusRequestEntityTooLarge

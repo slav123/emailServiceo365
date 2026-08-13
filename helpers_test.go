@@ -54,6 +54,33 @@ func TestParseEmailStripsQuotesAndSpace(t *testing.T) {
 	}
 }
 
+func TestValidAddress(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"a@example.com", true},
+		{"john.doe@example.com", true},
+		{"", false},
+		{"not-an-address", false},
+		// A quote would let a caller alter Graph's unescaped OData filter.
+		{"o'brien@example.com", false},
+		{`a" or startswith(mail,"ceo`, false},
+		{`a\@example.com`, false},
+		{"a' or startswith(mail,'ceo", false},
+		// Only the bare address reaches the filter, so the display-name form
+		// must not pass — callers of /check send a bare address.
+		{"Bob <bob@x.com>", false},
+		{"   ", false},
+	}
+
+	for _, c := range cases {
+		if got := validAddress(c.in); got != c.want {
+			t.Errorf("validAddress(%q) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
 func TestGenerateMessageIDIsUnique(t *testing.T) {
 	if generateMessageID("a@example.com") == generateMessageID("a@example.com") {
 		t.Error("Expected two calls to produce different message IDs")

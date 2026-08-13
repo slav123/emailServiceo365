@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,18 +77,28 @@ func (g *graphSender) Send(ctx context.Context, body EmailBody) (string, error) 
 	return messageID, nil
 }
 
-// Check reports whether the address resolves to a mailbox this app can see.
+// Check reports whether the address resolves to a mailbox this app can see. It
+// goes through parseEmail exactly as Send does, so both paths hand userID the
+// same bare address and share one cache entry for it.
 func (g *graphSender) Check(ctx context.Context, email string) error {
-	_, err := g.userID(ctx, email)
+	_, addr := parseEmail(email)
+	_, err := g.userID(ctx, addr)
 	return err
 }
 
 // userID resolves an address to a Graph user ID, caching successes for
 // UserCacheTTL. Failures are not cached, so a transient Graph error does not
 // stick.
+//
+// The key is lowercased because Graph's "mail eq" filter is case-insensitive:
+// a@x.com, A@x.com and a@X.com all resolve to the same mailbox, and keying on
+// the raw caller string would let one mailbox mint unlimited entries. The cache
+// never evicts, so its size must be bounded by real mailboxes, not by input.
 func (g *graphSender) userID(ctx context.Context, email string) (string, error) {
+	key := strings.ToLower(email)
+
 	g.mu.RLock()
-	entry, ok := g.cache[email]
+	entry, ok := g.cache[key]
 	g.mu.RUnlock()
 	if ok && g.now().Before(entry.expires) {
 		return entry.id, nil
@@ -99,7 +110,7 @@ func (g *graphSender) userID(ctx context.Context, email string) (string, error) 
 	}
 
 	g.mu.Lock()
-	g.cache[email] = cacheEntry{id: id, expires: g.now().Add(g.cfg.UserCacheTTL)}
+	g.cache[key] = cacheEntry{id: id, expires: g.now().Add(g.cfg.UserCacheTTL)}
 	g.mu.Unlock()
 
 	return id, nil

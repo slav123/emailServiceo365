@@ -170,14 +170,27 @@ Every error response is `{"error":"<message>"}`.
 | Condition | Status |
 | --- | --- |
 | Malformed JSON body | `400` |
-| `from` missing or unparseable | `400` |
+| `from` missing, unparseable, or not a plain mailbox address | `400` |
+| `/check/:email` address is not a plain mailbox address | `400` |
 | No `to`, `cc`, or `bcc` recipients | `400` |
 | Attachment `content` is not valid base64 | `400` |
 | Missing or wrong `API_KEY` | `401` |
 | Caller IP not in `ALLOWED_SENDERS` | `403` |
 | Mailbox not found in the tenant | `404` |
 | Decoded attachments exceed `MAX_ATTACHMENT_BYTES` | `413` |
+| Request body exceeds twice `MAX_ATTACHMENT_BYTES` | `413` |
 | Graph draft-create or draft-send failure | `500` |
+
+### Address validation
+
+The `from` address (after the display name is stripped) and the `/check/:email` path parameter must
+each be a bare, parseable mailbox address — `a@example.com`, not `Bob <a@example.com>` and not
+anything containing a quote or backslash. This is not cosmetic: that one address is interpolated into
+Graph's OData user filter (`mail eq '<addr>'`) without escaping, so a quote would let a caller rewrite
+the query. Both rejections are `400`.
+
+Addresses in `to`, `cc`, and `bcc` are **not** subject to this — they never reach the filter, only
+Graph recipient objects — so the `Name <addr@example.com>` form keeps working there.
 
 The `413` message names the attachment that pushed the request over the limit, e.g.:
 
@@ -200,8 +213,11 @@ Worth knowing before pointing a caller at this service instead of the old one:
    `MOVE` — a caller had no way to know whether filing actually worked. Here, the draft-create and
    draft-send Graph calls both complete before the response is sent, so a `200` guarantees a copy
    exists in Sent Items.
-3. **`"to": []` is now a `400`.** It used to return `200`, because the BCC-to-self address was itself
-   enough of a recipient for SMTP to accept the message. Now, at least one real recipient is required.
+3. **Zero recipients across `to`, `cc` *and* `bcc` is now a `400`.** It used to return `200`, because
+   the BCC-to-self address was itself enough of a recipient for SMTP to accept the message. Now at
+   least one real recipient is required — but the count is taken across all three fields together, so
+   an empty `to` with a non-empty `cc` or `bcc` is still a perfectly good request and returns `200`.
+   Only a request with no addresses anywhere is rejected.
 4. **Sends cost two Graph round-trips, not one SMTP conversation.** Creating the draft and then
    sending it is what makes the returned `Message-ID` genuine and caller-visible (Graph's `sendMail`
    action returns no identifier and ignores a caller-supplied one). This makes `POST /send` slower
@@ -209,7 +225,23 @@ Worth knowing before pointing a caller at this service instead of the old one:
 5. **Attachments are capped** at `MAX_ATTACHMENT_BYTES` (default 3 MiB, decoded). Graph limits the
    whole request to 4 MB and base64 encoding inflates the payload by roughly a third, so the cap sits
    comfortably under that. Files larger than the cap are rejected outright; supporting them would
-   require a Graph upload session, which neither this service nor `core-go-graphmail` implements.
+   require a Graph upload session, which neither this service nor `core-go-graphmail` implements. The
+   whole request body is separately capped at twice `MAX_ATTACHMENT_BYTES`, so an oversized body is
+   refused with `413` before it is read into memory.
+6. **The sender is no longer BCC'd on their own message.** The old service added the sending account
+   as a BCC recipient — that was how a copy reached Sent Items, via a delayed IMAP `MOVE`. Here the
+   draft-then-send flow files the Sent Items copy itself, so the sender is no longer on the envelope
+   and **no copy arrives in their INBOX**. Anything downstream that relied on that inbox copy —
+   a filter, a rule, an archiver — needs rethinking.
+7. **The `Message-ID` domain now comes from `from`.** It used to be built from the domain of the
+   stored SMTP `userName` for the account. Now it is the domain of the `from` address on the request.
+   For most accounts these were the same string; where they differed, the generated `Message-ID`
+   changes domain.
+8. **Per-send timeouts come from the HTTP server, not an SMTP client.** The old service bounded work
+   with go-simple-mail's 10s connect and 20s send timeouts. There is no SMTP client here, so the
+   bounds are the `http.Server` timeouts in `main.go` (60s read, 120s write, 120s idle) plus whatever
+   the caller's own client enforces. A slow Graph call is bounded by the write timeout, which is sized
+   for two Graph round-trips plus Kiota's internal retries.
 
 ### Endpoints that no longer exist
 
@@ -223,8 +255,14 @@ Graph application permissions.
 - **The address→Graph-user-ID cache never evicts expired entries.** Lookups are cached by email
   address for `USER_CACHE_TTL`, but an expired entry is only replaced (not removed) the next time that
   same address is looked up — there is no background sweep. In practice this is bounded: only
-  successful lookups are cached, and cache growth is capped by the number of distinct real mailboxes
-  the service actually sends as, not by the volume of traffic. Accepted as-is for this deployment.
+  successful lookups are cached, the key is lowercased so case variants of one address share an entry,
+  and cache growth is therefore capped by the number of distinct real mailboxes the service actually
+  sends as, not by the volume of traffic. Accepted as-is for this deployment.
+- **A failed send can leave an orphaned draft.** A send is two Graph calls: create the draft, then send
+  it. If the second fails after the first succeeded, the draft stays in the sender's Drafts folder and
+  nothing cleans it up — the caller gets a `500`, retries, and creates another. Under a Graph brownout,
+  with the underlying Kiota client retrying on top, these accumulate in real users' mailboxes and have
+  to be cleared by hand.
 - **Attachments over `MAX_ATTACHMENT_BYTES` are rejected, not chunked.** See "Differences from
   `emailService`" above.
 - **Single tenant per deployment.** One set of `TENANT_ID`/`CLIENT_ID`/`CLIENT_SECRET` serves the whole
@@ -259,9 +297,23 @@ podman build --platform linux/amd64 -t emailserviceo365 .
 ```
 
 `docker build -t emailserviceo365 .` is an equivalent substitute if podman is unavailable. The image
-is a multi-stage build: `golang:1.25-alpine` compiles a static binary (`Version` stamped via
-`-ldflags`), copied into `gcr.io/distroless/static-debian11` alongside the CA certificate bundle Graph
-TLS needs. The container listens on `8090` and runs `/server` as its entrypoint.
+is a multi-stage build: `golang:1.25-alpine` compiles a static binary (`Version` and `Build` both
+stamped via `-ldflags`; `make build` passes the short git SHA as the `BUILD` build-arg, defaulting to
+`unknown`), copied into `gcr.io/distroless/static-debian11` alongside the CA certificate bundle Graph
+TLS needs. `GIN_MODE=release` is set in the image so Gin does not log route registrations and ANSI
+colour codes into CloudWatch. The container listens on `8090` and runs `/server` as its entrypoint.
+
+### Startup and shutdown
+
+At startup the process loads config, then verifies the Azure credentials with `client.Ping` under a
+15-second timeout, logging on both sides of the call — a hanging AAD token endpoint shows up in the
+logs instead of as a silent process that never opens a port. Any failure exits non-zero before the
+listener starts.
+
+On `SIGTERM` or `SIGINT` — App Runner sends `SIGTERM` on every deploy — the server stops accepting
+connections and drains in-flight requests for up to 30 seconds before exiting. This matters because a
+send killed between the draft-create and draft-send Graph calls leaves an orphaned draft in a real
+user's mailbox.
 
 `make deployau` and `make deploypl` tag and push the built image to this project's ECR repositories in
 `ap-southeast-2` and `eu-central-1` respectively; both expect `aws` credentials/profile and a running

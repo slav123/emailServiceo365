@@ -1,5 +1,7 @@
+BUILD := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+
 build:
-	podman build --platform linux/amd64 -t emailserviceo365 .
+	podman build --platform linux/amd64 --build-arg BUILD=$(BUILD) -t emailserviceo365 .
 
 test:
 	go test ./...
