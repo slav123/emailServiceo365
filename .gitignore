@@ -1,1 +1,4 @@
 .superpowers/
+.env
+server
+*.exe
