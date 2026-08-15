@@ -22,6 +22,6 @@ COPY --from=golang /server .
 # ANSI colour codes in every CloudWatch log line.
 ENV GIN_MODE=release
 
-EXPOSE 8090
+EXPOSE 8095
 
 CMD ["/server"]
